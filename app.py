@@ -203,4 +203,9 @@ demo = gr.ChatInterface(
 
 if __name__ == "__main__":
     # In Gradio 6 the theme is passed to launch(), not to the constructor.
-    demo.launch(server_name="0.0.0.0", theme=gr.themes.Soft())
+    # Render (and most hosts) tell the app which port to use via $PORT.
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=int(os.environ.get("PORT", 7860)),
+        theme=gr.themes.Soft(),
+    )
