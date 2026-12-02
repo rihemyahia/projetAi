@@ -7,8 +7,7 @@ import torch
 import gradio as gr
 from sentence_transformers import SentenceTransformer
 
-import chat_logic
-
+import chatLogic as chat_logic
 # ============================================================
 # Configuration (must match the training script)
 # ============================================================
