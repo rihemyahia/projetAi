@@ -4,4 +4,3 @@ sentence-transformers==5.7.0
 scikit-learn==1.6.1
 numpy==2.4.6
 joblib==1.6.0
-gradio==6.31.0
