@@ -7,6 +7,8 @@ import torch
 import gradio as gr
 from sentence_transformers import SentenceTransformer
 
+import chat_logic
+
 # ============================================================
 # Configuration (must match the training script)
 # ============================================================
@@ -35,8 +37,8 @@ torch.set_num_threads(min(8, os.cpu_count() or 4))
 
 def clean(text):
     t = str(text)
-    t = t.replace("\u2019", "'").replace("\u2018", "'")
-    t = t.replace("\u201c", '"').replace("\u201d", '"')
+    t = t.replace("’", "'").replace("‘", "'")
+    t = t.replace("“", '"').replace("”", '"')
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -118,66 +120,13 @@ class BankingNLU:
 
 
 # ============================================================
-# Chat logic
-# ============================================================
-# Intents where the user may be losing money right now: show an urgent banner.
-URGENT_INTENTS = {
-    "lost_or_stolen_card", "card_swallowed", "compromised_card",
-    "card_payment_not_recognised", "direct_debit_payment_not_recognised",
-}
-URGENT_NOTE = (
-    "\n\n> \u26a0\ufe0f **Urgent?** If money may be taken from your account right now, "
-    "freeze your card first and call your bank's emergency line."
-)
-HANDOFF_NOTE = "\n\n_Still stuck? Contact your bank's support team for a human agent._"
-
-
-def pretty(intent):
-    return intent.replace("_", " ")
-
-
-def make_chatbot_response(nlu):
-    def chatbot_response(message, history):
-        if not message or not message.strip():
-            return "Please type a question first \U0001F642"
-        if len(message) > 500:
-            return "That message is a bit long. Could you shorten it to one or two sentences?"
-
-        r = nlu.predict(message)
-
-        if r["status"] == "not_banking":
-            return ("I'm a banking assistant, so I can only help with banking questions "
-                    "(cards, transfers, PIN, top ups...). Try one of the examples below!")
-        if r["status"] == "unknown":
-            return ("I couldn't match that to a service I support yet. "
-                    "Could you rephrase it, or contact your bank directly?" + HANDOFF_NOTE)
-        if r["status"] == "clarify":
-            if len(r["top"]) >= 2:
-                a, b = (pretty(name) for name, _ in r["top"][:2])
-                return (f"I want to be sure I help with the right thing. "
-                        f"Is your question about **{a}** or **{b}**?\n\n"
-                        f"_Reply with a short phrase such as \"{a}\"._")
-            return "Could you rephrase that? I'm not sure which banking service you mean."
-
-        intent = r["intent"]
-        answer = nlu.responses.get(
-            intent,
-            f"I understood this as **{pretty(intent)}**. "
-            "A support agent can help you with this in the app under Help > Chat.")
-        if intent in URGENT_INTENTS:
-            answer += URGENT_NOTE
-        confidence = f"{r['score']:.0%}" if r["score"] is not None else "n/a"
-        return f"{answer}\n\n<sub>Topic: {pretty(intent)} \u00b7 confidence {confidence}</sub>"
-    return chatbot_response
-
-
-# ============================================================
 # App
 # ============================================================
 DESCRIPTION = """
 Ask about **cards, PINs, transfers, top ups, exchange rates, account details** and more.
 
 \U0001F6A7 *Demo project: answers are examples, not real bank instructions.*
+\U0001F512 *Please don't type card numbers, passwords or other personal data.*
 """
 
 EXAMPLES = [
@@ -191,7 +140,14 @@ EXAMPLES = [
 ]
 
 nlu = BankingNLU.load(BUNDLE_PATH)
-respond = make_chatbot_response(nlu)
+pending_store = chat_logic.PendingStore()
+
+
+def respond(message, history, request: gr.Request = None):
+    # The session id lets the bot remember its own "A or B?" question.
+    session_id = getattr(request, "session_hash", None) or "default"
+    return chat_logic.respond(nlu, pending_store, session_id, message)
+
 
 demo = gr.ChatInterface(
     fn=respond,
@@ -202,8 +158,8 @@ demo = gr.ChatInterface(
 )
 
 if __name__ == "__main__":
-    # In Gradio 6 the theme is passed to launch(), not to the constructor.
     # Render (and most hosts) tell the app which port to use via $PORT.
+    # In Gradio 6 the theme is passed to launch(), not to the constructor.
     demo.launch(
         server_name="0.0.0.0",
         server_port=int(os.environ.get("PORT", 7860)),
