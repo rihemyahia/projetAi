@@ -1,4 +1,3 @@
-
 import os
 import re
 
@@ -9,24 +8,12 @@ import gradio as gr
 from sentence_transformers import SentenceTransformer
 
 # ============================================================
-# Configuration (copied from training script)
+# Configuration (must match the training script)
 # ============================================================
 UNKNOWN_LABEL = "unknown_intent"
 NOT_BANKING = "not_banking_relevant"
 BUNDLE_PATH = "banking_chatbot_v9.pkl"
 
-BANK_TERMS = (
-    r"\b(banks?|bankers?|banking|branch(es)?|accounts?|atms?|pin|iban|swift|"
-    r"sort code|routing number|mortgages?|loans?|overdrafts?|statements?|"
-    r"cheques?|chequebook|checkbook|certified checks?|cashier'?s checks?|"
-    r"deposits?|withdraw(al|als|ing)?|transfers?|top[- ]?ups?|debit|"
-    r"credit cards?|savings|wire|financial advis[eo]rs?|teller)\b"
-)
-NON_BANK_TERMS = (
-    r"\b(netflix|amazon|spotify|facebook|instagram|twitter|gmail|linkedin|uber|"
-    r"ebay|walmart|paypal|venmo|cash app|kindle|library|gym|steam|xbox|"
-    r"playstation|tiktok|whatsapp|snapchat)\b"
-)
 RESCUE_TERMS = (
     r"\b(banks?|bankers?|banking|branch(es)? (hours|open|near)|atms?|iban|swift|"
     r"sort code|routing number|mortgages?|overdrafts?|cheques?|chequebook|"
@@ -44,18 +31,17 @@ else:
     DEVICE = "cpu"
 
 torch.set_num_threads(min(8, os.cpu_count() or 4))
-print(f"Device: {DEVICE} | threads: {torch.get_num_threads()}")
 
 
 def clean(text):
     t = str(text)
-    t = t.replace("’", "'").replace("‘", "'")
-    t = t.replace("“", '"').replace("”", '"')
+    t = t.replace("\u2019", "'").replace("\u2018", "'")
+    t = t.replace("\u201c", '"').replace("\u201d", '"')
     return re.sub(r"\s+", " ", t).strip()
 
 
 # ============================================================
-# Inference class (unchanged)
+# Inference class (same logic as training)
 # ============================================================
 class BankingNLU:
     def __init__(self, bundle):
@@ -70,7 +56,7 @@ class BankingNLU:
         self.labels = bundle["labels"]
         self.score_min = bundle["stage2_score_min"]
         self.gap_min = bundle["stage2_gap_min"]
-        self.clarify_floor = bundle.get("stage2_clarify_floor", 0.15)   # NEW
+        self.clarify_floor = bundle.get("stage2_clarify_floor", 0.15)
         self.responses = bundle.get("responses", {})
         self.unknown_id = len(self.labels) - 1
         self.embedder = SentenceTransformer(
@@ -122,7 +108,6 @@ class BankingNLU:
         out["top"] = [(self.labels[int(i)], round(float(probs[int(i)]), 3))
                       for i in order if int(i) != self.unknown_id][:top_k]
 
-        # Three-way decision, mirroring `decide()`.
         if best == self.unknown_id or best_p < cf:
             out["status"], out["intent"] = "unknown", UNKNOWN_LABEL
         elif best_p < sm or gap < gm:
@@ -133,47 +118,89 @@ class BankingNLU:
 
 
 # ============================================================
-# Chatbot response (unchanged)
+# Chat logic
 # ============================================================
+# Intents where the user may be losing money right now: show an urgent banner.
+URGENT_INTENTS = {
+    "lost_or_stolen_card", "card_swallowed", "compromised_card",
+    "card_payment_not_recognised", "direct_debit_payment_not_recognised",
+}
+URGENT_NOTE = (
+    "\n\n> \u26a0\ufe0f **Urgent?** If money may be taken from your account right now, "
+    "freeze your card first and call your bank's emergency line."
+)
+HANDOFF_NOTE = "\n\n_Still stuck? Contact your bank's support team for a human agent._"
+
+
+def pretty(intent):
+    return intent.replace("_", " ")
+
+
 def make_chatbot_response(nlu):
     def chatbot_response(message, history):
         if not message or not message.strip():
-            return "Please enter a message."
+            return "Please type a question first \U0001F642"
+        if len(message) > 500:
+            return "That message is a bit long. Could you shorten it to one or two sentences?"
 
         r = nlu.predict(message)
 
         if r["status"] == "not_banking":
-            return ("I'm a banking assistant. "
-                    "Please ask me a question related to banking services.")
+            return ("I'm a banking assistant, so I can only help with banking questions "
+                    "(cards, transfers, PIN, top ups...). Try one of the examples below!")
         if r["status"] == "unknown":
-            return ("Sorry, I couldn't identify a supported banking service for your "
-                    "request. Please rephrase it or contact your bank for assistance.")
+            return ("I couldn't match that to a service I support yet. "
+                    "Could you rephrase it, or contact your bank directly?" + HANDOFF_NOTE)
         if r["status"] == "clarify":
             if len(r["top"]) >= 2:
-                a, b = [name.replace("_", " ") for name, _ in r["top"][:2]]
-                return f"I'm not sure what you mean. Is your question about **{a}** or **{b}**?"
+                a, b = (pretty(name) for name, _ in r["top"][:2])
+                return (f"I want to be sure I help with the right thing. "
+                        f"Is your question about **{a}** or **{b}**?\n\n"
+                        f"_Reply with a short phrase such as \"{a}\"._")
             return "Could you rephrase that? I'm not sure which banking service you mean."
 
         intent = r["intent"]
         answer = nlu.responses.get(
             intent,
-            f"I understood your request as **{intent.replace('_', ' ')}**. "
+            f"I understood this as **{pretty(intent)}**. "
             "A support agent can help you with this in the app under Help > Chat.")
-        return f"{answer}\n\n_(detected intent: `{intent}`)_"
+        if intent in URGENT_INTENTS:
+            answer += URGENT_NOTE
+        confidence = f"{r['score']:.0%}" if r["score"] is not None else "n/a"
+        return f"{answer}\n\n<sub>Topic: {pretty(intent)} \u00b7 confidence {confidence}</sub>"
     return chatbot_response
 
 
 # ============================================================
 # App
 # ============================================================
-nlu = BankingNLU.load("banking_chatbot_v9.pkl")
-respond = make_chatbot_response(nlu)   # respond(message, history) -> str
+DESCRIPTION = """
+Ask about **cards, PINs, transfers, top ups, exchange rates, account details** and more.
+
+\U0001F6A7 *Demo project: answers are examples, not real bank instructions.*
+"""
+
+EXAMPLES = [
+    "I lost my card at the station",
+    "How do I change my PIN?",
+    "My transfer is still pending",
+    "My top up failed",
+    "Which currencies can I hold?",
+    "Can I apply for a mortgage?",
+    "What's the weather today?",
+]
+
+nlu = BankingNLU.load(BUNDLE_PATH)
+respond = make_chatbot_response(nlu)
 
 demo = gr.ChatInterface(
     fn=respond,
-    title="Banking Assistant",
-    description="Ask me questions about your banking services.",
+    title="\U0001F3E6 Banking Assistant",
+    description=DESCRIPTION,
+    examples=EXAMPLES,
+    cache_examples=False,
 )
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0")
+    # In Gradio 6 the theme is passed to launch(), not to the constructor.
+    demo.launch(server_name="0.0.0.0", theme=gr.themes.Soft())
